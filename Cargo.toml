@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-iced = { version = "0.12", features = ["tokio"] }
+iced = { version = "0.12", features = ["tokio", "image"] }
 rodio = "0.19"
 tokio = { version = "1", features = ["full"] }
 mp3-duration = "0.1"

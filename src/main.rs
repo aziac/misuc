@@ -1,13 +1,15 @@
-use iced::widget::{button, column, container, row, scrollable, slider, text, text_input};
+use iced::widget::{button, column, container, image, progress_bar, row, scrollable, slider, text, text_input};
 use iced::{executor, time, Application, Command, Element, Length, Settings, Theme};
+use id3::Tag;
 use rodio::{Decoder, OutputStream, Sink};
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use tokio::process::Command as TokioCommand;
 
 // ==========================================
 // 1. MESSAGES & STATE
@@ -16,11 +18,23 @@ use tokio::process::Command as TokioCommand;
 pub enum Message {
     UrlChanged(String),
     DownloadPressed,
-    DownloadFinished(Result<String, String>),
     PlaySong(PathBuf),
     TogglePlayback,
     Seek(f32),
-    Tick,
+    Tick, // Now fires 10 times a second for smooth UI
+}
+
+pub struct DownloadItem {
+    pub title: String,
+    pub progress: f32, // 0.0 to 100.0
+}
+
+// Background thread sends these to the main UI
+pub enum DownloadUpdate {
+    Started(Vec<String>),
+    Progress(usize, f32),
+    Finished,
+    Error(String),
 }
 
 pub struct Mp3PlayerApp {
@@ -30,20 +44,23 @@ pub struct Mp3PlayerApp {
     music_dir: PathBuf,
     songs: Vec<PathBuf>,
     
-    // Audio backend communication
     audio_tx: Sender<AudioCommand>,
     
-    // Playback state for GUI
+    // Download queue state
+    download_queue: Vec<DownloadItem>,
+    dl_tx: Sender<DownloadUpdate>,
+    dl_rx: Arc<Mutex<Receiver<DownloadUpdate>>>,
+    
     current_song: Option<String>,
     is_playing: bool,
     progress_secs: f32,
     total_duration_secs: f32,
+    cover_art: Option<image::Handle>,
 }
 
 // ==========================================
 // 2. AUDIO BACKGROUND THREAD
 // ==========================================
-// We run audio on a separate thread so rodio doesn't block the Iced GUI.
 pub enum AudioCommand {
     Play(PathBuf),
     Pause,
@@ -53,16 +70,13 @@ pub enum AudioCommand {
 
 fn spawn_audio_thread() -> Sender<AudioCommand> {
     let (tx, rx) = mpsc::channel::<AudioCommand>();
-    
     thread::spawn(move || {
-        // Initialize audio output
         let (_stream, stream_handle) = OutputStream::try_default().unwrap();
         let mut sink = Sink::try_new(&stream_handle).unwrap();
-
         for cmd in rx.iter() {
             match cmd {
                 AudioCommand::Play(path) => {
-                    sink.stop(); // Clear previous song
+                    sink.stop(); 
                     sink = Sink::try_new(&stream_handle).unwrap(); 
                     if let Ok(file) = File::open(path) {
                         if let Ok(source) = Decoder::new(BufReader::new(file)) {
@@ -73,42 +87,13 @@ fn spawn_audio_thread() -> Sender<AudioCommand> {
                 }
                 AudioCommand::Pause => sink.pause(),
                 AudioCommand::Resume => sink.play(),
-                AudioCommand::Seek(duration) => {
-                    // try_seek works for standard mp3s on rodio 0.19
-                    let _ = sink.try_seek(duration); 
-                }
+                AudioCommand::Seek(duration) => { let _ = sink.try_seek(duration); }
             }
         }
     });
     tx
 }
 
-// ==========================================
-// 3. ASYNC DOWNLOADER
-// ==========================================
-async fn download_youtube(url: String, output_dir: PathBuf) -> Result<String, String> {
-    let output_template = output_dir.join("%(title)s.%(ext)s");
-    
-    // Spawns: yt-dlp -x --audio-format mp3 -o "./music/%(title)s.%(ext)s" <URL>
-    let output = TokioCommand::new("yt-dlp")
-        .arg("-x")
-        .arg("--audio-format")
-        .arg("mp3")
-        .arg("-o")
-        .arg(output_template.to_str().unwrap())
-        .arg(&url)
-        .output()
-        .await
-        .map_err(|e| format!("Failed to start yt-dlp: {}", e))?;
-
-    if output.status.success() {
-        Ok("Download complete!".into())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).to_string())
-    }
-}
-
-// Helper to scan directory for MP3s
 fn scan_directory(dir: &Path) -> Vec<PathBuf> {
     let mut songs = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
@@ -122,7 +107,7 @@ fn scan_directory(dir: &Path) -> Vec<PathBuf> {
 }
 
 // ==========================================
-// 4. ICED APPLICATION IMPLEMENTATION
+// 3. ICED APPLICATION IMPLEMENTATION
 // ==========================================
 impl Application for Mp3PlayerApp {
     type Executor = executor::Default;
@@ -132,7 +117,9 @@ impl Application for Mp3PlayerApp {
 
     fn new(_flags: ()) -> (Self, Command<Message>) {
         let music_dir = PathBuf::from("./music");
-        fs::create_dir_all(&music_dir).unwrap_or_default(); // Ensure dir exists
+        fs::create_dir_all(&music_dir).unwrap_or_default(); 
+
+        let (dl_tx, dl_rx) = mpsc::channel();
 
         let app = Mp3PlayerApp {
             download_url: String::new(),
@@ -141,10 +128,14 @@ impl Application for Mp3PlayerApp {
             songs: scan_directory(&music_dir),
             music_dir,
             audio_tx: spawn_audio_thread(),
+            download_queue: Vec::new(),
+            dl_tx,
+            dl_rx: Arc::new(Mutex::new(dl_rx)),
             current_song: None,
             is_playing: false,
             progress_secs: 0.0,
             total_duration_secs: 100.0,
+            cover_art: None,
         };
         (app, Command::none())
     }
@@ -162,32 +153,92 @@ impl Application for Mp3PlayerApp {
             Message::DownloadPressed => {
                 if !self.download_url.is_empty() && !self.is_downloading {
                     self.is_downloading = true;
-                    self.download_status = "Downloading & Converting...".into();
+                    self.download_status = "Fetching playlist info...".into();
+                    self.download_queue.clear();
                     
-                    // Trigger async download task
-                    return Command::perform(
-                        download_youtube(self.download_url.clone(), self.music_dir.clone()),
-                        Message::DownloadFinished,
-                    );
+                    let url = self.download_url.clone();
+                    let dir = self.music_dir.clone();
+                    let tx = self.dl_tx.clone();
+                    
+                    // Spawn standard OS thread for processing stdout stream
+                    thread::spawn(move || {
+                        // Phase 1: Rapidly fetch titles only
+                        let out = StdCommand::new("yt-dlp")
+                            .arg("--flat-playlist").arg("-q")
+                            .arg("--print").arg("%(title)s")
+                            .arg(&url).output();
+                            
+                        let mut titles = vec![];
+                        if let Ok(o) = out {
+                            if o.status.success() {
+                                let stdout = String::from_utf8_lossy(&o.stdout);
+                                for line in stdout.lines() {
+                                    if !line.trim().is_empty() { titles.push(line.trim().to_string()); }
+                                }
+                            }
+                        }
+                        if titles.is_empty() { titles.push("Unknown Track".to_string()); }
+                        let _ = tx.send(DownloadUpdate::Started(titles));
+                        
+                        // Phase 2: Start actual download
+                        let out_tmpl = dir.join("%(title)s.%(ext)s");
+                        if let Ok(mut child) = StdCommand::new("yt-dlp")
+                            .arg("-x").arg("--audio-format").arg("mp3")
+                            .arg("--yes-playlist").arg("--add-metadata").arg("--embed-thumbnail")
+                            .arg("--newline").arg("--no-colors")
+                            .arg("-o").arg(out_tmpl.to_str().unwrap())
+                            .arg(&url)
+                            .stdout(Stdio::piped()).spawn() 
+                        {
+                            let stdout = child.stdout.take().unwrap();
+                            let reader = BufReader::new(stdout);
+                            let mut current_idx = 0;
+                            
+                            // Parse yt-dlp output streams line-by-line in real time
+                            for line in reader.lines().flatten() {
+                                // Track playlist position ("Downloading item 1 of 5")
+                                if line.contains("Downloading item") || line.contains("Downloading video") {
+                                    let parts: Vec<&str> = line.split_whitespace().collect();
+                                    if let Some(pos) = parts.iter().position(|&p| p == "of") {
+                                        if pos > 0 {
+                                            if let Ok(num) = parts[pos - 1].parse::<usize>() {
+                                                current_idx = num.saturating_sub(1);
+                                            }
+                                        }
+                                    }
+                                }
+                                
+                                // Extract percentage ("[download]  25.0% of...")
+                                if line.starts_with("[download]") && line.contains("%") {
+                                    if let Some(pct_str) = line.split('%').next() {
+                                        if let Some(num_str) = pct_str.split_whitespace().last() {
+                                            if let Ok(pct) = num_str.parse::<f32>() {
+                                                let _ = tx.send(DownloadUpdate::Progress(current_idx, pct));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = child.wait();
+                            let _ = tx.send(DownloadUpdate::Finished);
+                        } else {
+                            let _ = tx.send(DownloadUpdate::Error("Failed to start yt-dlp process".into()));
+                        }
+                    });
                 }
-                Command::none()
-            }
-            Message::DownloadFinished(result) => {
-                self.is_downloading = false;
-                match result {
-                    Ok(msg) => {
-                        self.download_status = msg;
-                        self.download_url.clear();
-                        self.songs = scan_directory(&self.music_dir); // Refresh library
-                    }
-                    Err(e) => self.download_status = format!("Error: {}", e),
-                }
+                self.download_url.clear();
                 Command::none()
             }
             Message::PlaySong(path) => {
-                // Get accurate duration for the slider
                 if let Ok(duration) = mp3_duration::from_path(&path) {
                     self.total_duration_secs = duration.as_secs_f32();
+                }
+                
+                self.cover_art = None; 
+                if let Ok(tag) = Tag::read_from_path(&path) {
+                    if let Some(pic) = tag.pictures().next() {
+                        self.cover_art = Some(image::Handle::from_memory(pic.data.clone()));
+                    }
                 }
                 
                 self.current_song = Some(path.file_name().unwrap().to_string_lossy().to_string());
@@ -211,9 +262,36 @@ impl Application for Mp3PlayerApp {
                 Command::none()
             }
             Message::Tick => {
-                // Progress the slider automatically if playing
+                // 1. Progress slider for audio (0.1s increments because Tick runs 10x a second)
                 if self.is_playing && self.progress_secs < self.total_duration_secs {
-                    self.progress_secs += 1.0; 
+                    self.progress_secs += 0.1; 
+                }
+                
+                // 2. Poll download thread for progress updates
+                if let Ok(rx) = self.dl_rx.lock() {
+                    while let Ok(update) = rx.try_recv() {
+                        match update {
+                            DownloadUpdate::Started(titles) => {
+                                self.download_queue = titles.into_iter().map(|t| DownloadItem { title: t, progress: 0.0 }).collect();
+                                self.download_status = "Downloading...".into();
+                            }
+                            DownloadUpdate::Progress(idx, pct) => {
+                                if idx < self.download_queue.len() {
+                                    self.download_queue[idx].progress = pct;
+                                }
+                            }
+                            DownloadUpdate::Finished => {
+                                self.is_downloading = false;
+                                self.download_status = "All downloads complete!".into();
+                                for item in &mut self.download_queue { item.progress = 100.0; } // Ensure all display full
+                                self.songs = scan_directory(&self.music_dir); // Refresh library
+                            }
+                            DownloadUpdate::Error(e) => {
+                                self.is_downloading = false;
+                                self.download_status = format!("Error: {}", e);
+                            }
+                        }
+                    }
                 }
                 Command::none()
             }
@@ -221,17 +299,16 @@ impl Application for Mp3PlayerApp {
     }
 
     fn subscription(&self) -> iced::Subscription<Message> {
-        // Ticks every second to update the progress slider
-        if self.is_playing {
-            time::every(Duration::from_secs(1)).map(|_| Message::Tick)
+        // Runs at 10 ticks a second so progress bars and sliders update smoothly
+        if self.is_playing || self.is_downloading {
+            time::every(Duration::from_millis(100)).map(|_| Message::Tick)
         } else {
             iced::Subscription::none()
         }
     }
 
     fn view(&self) -> Element<Message> {
-        // 1. Top Downloader Section
-        let url_input = text_input("Paste YouTube URL here...", &self.download_url)
+        let url_input = text_input("Paste YouTube Video or Playlist URL...", &self.download_url)
             .on_input(Message::UrlChanged)
             .padding(10);
             
@@ -244,8 +321,8 @@ impl Application for Mp3PlayerApp {
             text(&self.download_status).size(14),
         ].spacing(10);
 
-        // 2. Music Library Section
-        let mut song_list = column![text("Local Library").size(24)].spacing(10);
+        // -- LEFT: Library --
+        let mut song_list = column![text("Local Library").size(20)].spacing(10);
         for song in &self.songs {
             let name = song.file_name().unwrap_or_default().to_string_lossy().to_string();
             song_list = song_list.push(
@@ -255,24 +332,63 @@ impl Application for Mp3PlayerApp {
                 ].spacing(10).align_items(iced::Alignment::Center)
             );
         }
+        let library_scroll = scrollable(song_list).height(Length::FillPortion(1));
 
-        // 3. Player Controls Section
-        let play_text = if self.is_playing { "Pause" } else { "Play" };
-        let current_track = text(self.current_song.as_deref().unwrap_or("No song playing"));
+        // -- RIGHT: Download Queue --
+        let mut queue_list = column![text("Download Queue").size(20)].spacing(10);
+        if self.download_queue.is_empty() {
+            queue_list = queue_list.push(text("No active downloads."));
+        } else {
+            for item in &self.download_queue {
+                queue_list = queue_list.push(
+                    column![
+                        text(&item.title),
+                        progress_bar(0.0..=100.0, item.progress)
+                    ].spacing(5)
+                );
+            }
+        }
+        let queue_scroll = scrollable(queue_list).height(Length::FillPortion(1));
         
-        let controls = column![
-            current_track,
-            row![
-                button(play_text).on_press(Message::TogglePlayback),
-                slider(0.0..=self.total_duration_secs, self.progress_secs, Message::Seek)
-            ].spacing(15).align_items(iced::Alignment::Center)
-        ].spacing(10);
+        // Put Library and Queue side by side
+        let middle_section = row![
+            library_scroll.width(Length::FillPortion(1)),
+            queue_scroll.width(Length::FillPortion(1))
+        ].spacing(20);
+
+        // -- BOTTOM: Player Controls --
+        let play_text = if self.is_playing { "Pause" } else { "Play" };
+        let current_track = text(self.current_song.as_deref().unwrap_or("No song playing"))
+            .size(20)
+            .horizontal_alignment(iced::alignment::Horizontal::Center);
+        
+        let mut center_content = column![].align_items(iced::Alignment::Center).spacing(15);
+        
+        if let Some(art) = &self.cover_art {
+            center_content = center_content.push(
+                image(art.clone())
+                    .width(Length::Fixed(250.0))
+                    .height(Length::Fixed(250.0))
+            );
+        }
+        
+        let slider_row = row![
+            text(format!("{:.0}s", self.progress_secs)),
+            slider(0.0..=self.total_duration_secs, self.progress_secs, Message::Seek)
+                .width(Length::Fill),
+            text(format!("{:.0}s", self.total_duration_secs)),
+        ].spacing(15).align_items(iced::Alignment::Center);
+
+        center_content = center_content
+            .push(current_track)
+            .push(button(play_text).on_press(Message::TogglePlayback))
+            .push(slider_row);
 
         // Assemble layout
         let layout = column![
             top_section,
-            scrollable(song_list).height(Length::Fill), // Library expands to fill space
-            controls
+            middle_section,
+            center_content 
         ]
         .spacing(20)
         .padding(20);
@@ -287,7 +403,7 @@ impl Application for Mp3PlayerApp {
 pub fn main() -> iced::Result {
     Mp3PlayerApp::run(Settings {
         window: iced::window::Settings {
-            size: iced::Size::new(600.0, 700.0),
+            size: iced::Size::new(800.0, 900.0), // Widened window for side-by-side library & queue
             ..Default::default()
         },
         ..Settings::default()
